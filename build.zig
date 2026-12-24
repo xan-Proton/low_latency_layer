@@ -11,8 +11,8 @@ pub fn build(b: *std.Build) void {
         .link_libcpp = true,
         .pic = true,
     });
-    module.addIncludePath(headers.path("Vulkan-Headers-36872f9062b17b1a30b8ed1d81ca5ea6bb608a72/include"));
-    module.addIncludePath(utility.path("Vulkan-Utility-Libraries-b538fb5b08513aa78346cd414ad5e576a2a3e920/include"));
+    module.addIncludePath(headers.path("include"));
+    module.addIncludePath(utility.path("include"));
     module.addIncludePath(b.path("src"));
     module.addCSourceFiles(.{ .files = &.{
         "src/context.cc",
@@ -36,7 +36,7 @@ pub fn build(b: *std.Build) void {
         "src/submission_span.cc",
         "src/timestamp_pool.cc",
     }, .flags = &.{ "-std=c++23", "-D_GLIBCXX_ASSERTIONS", "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS" } });
-    module.addCSourceFiles(.{ .root = utility.path("Vulkan-Utility-Libraries-b538fb5b08513aa78346cd414ad5e576a2a3e920/src/vulkan"), .files = &.{
+    module.addCSourceFiles(.{ .root = utility.path("src/vulkan"), .files = &.{
         "vk_safe_struct_core.cpp", "vk_safe_struct_ext.cpp", "vk_safe_struct_khr.cpp", "vk_safe_struct_utils.cpp", "vk_safe_struct_vendor.cpp", "vk_safe_struct_manual.cpp",
     }, .flags = &.{"-std=c++17"} });
     module.linkSystemLibrary("vulkan", .{});

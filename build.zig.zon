@@ -6,11 +6,11 @@
     .dependencies = .{
         .vulkan_headers = .{
             .url = "https://github.com/KhronosGroup/Vulkan-Headers/archive/36872f9062b17b1a30b8ed1d81ca5ea6bb608a72.tar.gz",
-            .hash = "N-V-__8AAEslvgHsJtr5JMV2tbiREk8DLhCqMG_U-Iqm3jfP",
+            .hash = "N-V-__8AAEslvgGRbxBqfPn85cwJ2mjaFA8-ffySoLxoCIB2",
         },
         .vulkan_utility = .{
             .url = "https://github.com/KhronosGroup/Vulkan-Utility-Libraries/archive/b538fb5b08513aa78346cd414ad5e576a2a3e920.tar.gz",
-            .hash = "N-V-__8AABwxYQDFdAA2aTCCu9_vLzWxS9aYcbW05XZlGZGn",
+            .hash = "N-V-__8AABwxYQBs6y_Z1Nitf6qG5-0powGxoTInNa3RMnLD",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "low_latency_layer.json.in", "README.xan.md" },
