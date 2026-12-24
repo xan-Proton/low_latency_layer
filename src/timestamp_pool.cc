@@ -39,10 +39,12 @@ TimestampPool::QueryChunk::QueryChunk(const QueueContext& queue_context)
       command_buffers(std::make_unique<CommandBuffersOwner>(queue_context)) {
 
     this->free_indices = []() {
-        constexpr auto keys = std::views::iota(0u, QueryChunk::CHUNK_SIZE) |
-                              std::views::stride(2u);
-        return std::unordered_set<std::uint32_t>(std::begin(keys),
-                                                 std::end(keys));
+        std::unordered_set<std::uint32_t> keys;
+        for (std::uint32_t index = 0; index < QueryChunk::CHUNK_SIZE;
+             index += 2u) {
+            keys.insert(index);
+        }
+        return keys;
     }();
 }
 
