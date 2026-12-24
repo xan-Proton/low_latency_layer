@@ -30,13 +30,19 @@ class DeviceContext;
 //     2. Use its provided head/tail command buffers in a queue submission.
 //        These commands write timing information for TOP_OF_PIPE_BIT and
 //        BOTTOM_OF_PIPE_BIT respectively.
-//     3. If the queue submission succeeds, set was_submitted to true on the
-//        handle. This tells the destructor that it needs to wait until the
-//        timestamp is written before allowing reuse.
-//     4. Grab the time, or wait until it's ready.
-//     5. Destruct the handle to return the key to the pool. The pool handles
+//     3. Later in the same submission, signal .get_semaphore() with
+//        .next_signal_value(). Hold .submit_mutex from that call until the
+//        submit returns.
+//     4. If the submission succeeds, call .mark_submitted(value) so the pool
+//        waits for it to complete before reuse.
+//     5. Grab the time, or wait until it's ready.
+//     6. Destruct the handle to return the key to the pool. The pool handles
 //        when the actual handle's contents can be reused as they must be alive
 //        until vulkan is done with them.
+//
+// A written timestamp doesn't mean its command buffer has finished: drivers
+// may append work after it (RADV does). Re-recording a pending command buffer
+// is invalid and can hang the GPU, so we wait for the whole submission.
 class TimestampPool final {
   private:
     QueueContext& queue_context;
@@ -114,10 +120,11 @@ class TimestampPool final {
 
       public:
         const std::uint32_t query_index{};
-        // If a queue submit allocates a handle, but fails before this is set,
-        // then the reaper must skip await_end as the queries were reset but
-        // never written (avoiding a hang).
-        std::atomic<bool> was_submitted{};
+
+      private:
+        // Zero if never submitted, so the reaper doesn't wait on a value that
+        // will never be signalled.
+        std::atomic<std::uint64_t> signal_value{};
 
       public:
         explicit Handle(TimestampPool& timestamp_pool, QueryChunk& query_chunk,
@@ -131,6 +138,8 @@ class TimestampPool final {
       public:
         const VkCommandBuffer& get_start_buffer() const;
         const VkCommandBuffer& get_end_buffer() const;
+
+        void mark_submitted(const std::uint64_t value);
 
       private:
         DeviceClock::time_point
@@ -152,9 +161,32 @@ class TimestampPool final {
     };
 
   private:
-    void do_reaper(const std::stop_token stoken);
+    struct SemaphoreOwner final {
+      private:
+        const QueueContext& queue_context;
+        VkSemaphore semaphore{};
+
+      public:
+        explicit SemaphoreOwner(const QueueContext& queue_context);
+        SemaphoreOwner(const SemaphoreOwner&) = delete;
+        SemaphoreOwner(SemaphoreOwner&&) = delete;
+        SemaphoreOwner& operator=(const SemaphoreOwner&) = delete;
+        SemaphoreOwner& operator=(SemaphoreOwner&&) = delete;
+        ~SemaphoreOwner();
+
+      public:
+        operator const VkSemaphore&() const { return this->semaphore; }
+    };
 
   private:
+    void do_reaper(const std::stop_token stoken);
+    void await_signal_value(const std::uint64_t value) const;
+
+  private:
+    // Must outlive reaper_worker, which waits on it.
+    std::unique_ptr<SemaphoreOwner> semaphore{};
+    std::atomic<std::uint64_t> last_signal_value{};
+
     std::mutex mutex{};
     std::condition_variable_any cv{};
 
@@ -173,6 +205,13 @@ class TimestampPool final {
 
   public:
     std::shared_ptr<Handle> acquire();
+
+    const VkSemaphore& get_semaphore() const;
+    std::uint64_t next_signal_value();
+
+    // Keeps signal values in submission order when the app submits to this
+    // queue from several threads (VK_KHR_internally_synchronized_queues).
+    std::mutex submit_mutex{};
 };
 
 } // namespace low_latency
