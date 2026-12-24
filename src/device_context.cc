@@ -13,10 +13,11 @@ DeviceContext::DeviceContext(InstanceContext& parent_instance,
                              PhysicalDeviceContext& parent_physical_device,
                              const VkDevice& device,
                              const bool was_layer_enabled,
-                             VkuDeviceDispatchTable&& vtable)
+                             VkuDeviceDispatchTable&& vtable,
+                             const PFN_vkSetDeviceLoaderData set_loader_data)
     : instance(parent_instance), physical_device(parent_physical_device),
       was_layer_enabled(was_layer_enabled), device(device),
-      vtable(std::move(vtable)) {
+      vtable(std::move(vtable)), set_device_loader_data(set_loader_data) {
 
     if (!this->was_layer_enabled) {
         return;

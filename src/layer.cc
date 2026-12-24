@@ -177,7 +177,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    const auto create_info = [&]() -> auto {
+    const auto find_create_info = [&](const VkLayerFunction function) {
         for (auto i = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
              i; i = i->pNext) {
             if (i->sType != VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO) {
@@ -186,16 +186,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
 
             const auto info =
                 reinterpret_cast<const VkLayerDeviceCreateInfo*>(i);
-            if (info->function != VK_LAYER_LINK_INFO) {
+            if (info->function != function) {
                 continue;
             }
             return info;
         }
         return static_cast<const VkLayerDeviceCreateInfo*>(nullptr);
-    }();
+    };
+
+    const auto create_info = find_create_info(VK_LAYER_LINK_INFO);
     if (!create_info || !create_info->u.pLayerInfo) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+
+    const auto set_loader_data = [&]() -> PFN_vkSetDeviceLoaderData {
+        const auto info = find_create_info(VK_LOADER_DATA_CALLBACK);
+        return info ? info->u.pfnSetDeviceLoaderData : nullptr;
+    }();
 
     const auto gipa = create_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
     const auto gdpa = create_info->u.pLayerInfo->pfnNextGetDeviceProcAddr;
@@ -282,6 +289,29 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
                 });
         }
 
+        // Same for timeline semaphores, which our timestamp pools need.
+        if (const auto vk12 =
+                vku::FindStructInPNextChain<VkPhysicalDeviceVulkan12Features>(
+                    const_cast<void*>(next_create_info.pNext));
+            vk12) {
+
+            vk12->timelineSemaphore = VK_TRUE;
+        } else if (const auto tsf = vku::FindStructInPNextChain<
+                       VkPhysicalDeviceTimelineSemaphoreFeatures>(
+                       const_cast<void*>(next_create_info.pNext));
+                   tsf) {
+
+            tsf->timelineSemaphore = VK_TRUE;
+        } else {
+            vku::AddToPnext(
+                next_create_info,
+                VkPhysicalDeviceTimelineSemaphoreFeatures{
+                    .sType =
+                        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES,
+                    .timelineSemaphore = VK_TRUE,
+                });
+        }
+
         return next_create_info;
     }();
 
@@ -305,9 +335,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(
     const auto lock = std::scoped_lock{layer_context.mutex};
     assert(!layer_context.contexts.contains(key));
     layer_context.contexts.try_emplace(
-        key,
-        std::make_shared<DeviceContext>(context->instance, *context, *pDevice,
-                                        was_layer_enabled, std::move(vtable)));
+        key, std::make_shared<DeviceContext>(
+                 context->instance, *context, *pDevice, was_layer_enabled,
+                 std::move(vtable), set_loader_data));
 
     return VK_SUCCESS;
 }
@@ -445,18 +475,37 @@ QueueSubmit(VkQueue queue, std::uint32_t submit_count,
             return next_submit;
         });
 
-    if (const auto result = vtable.QueueSubmit(
-            queue, static_cast<std::uint32_t>(std::size(next_submits)),
-            std::data(next_submits), fence);
-        result != VK_SUCCESS) {
+    // Signal our timeline semaphore in a trailing batch. The signal covers all
+    // earlier work in submission order, so it marks our command buffers as
+    // reusable. A separate batch leaves the app's pNext chains untouched.
+    auto submit_lock = std::unique_lock{context->timestamp_pool->submit_mutex};
+    const auto& semaphore = context->timestamp_pool->get_semaphore();
+    const auto signal_value = context->timestamp_pool->next_signal_value();
+    const auto signal_tssi = VkTimelineSemaphoreSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &signal_value,
+    };
+    next_submits.push_back(VkSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .pNext = &signal_tssi,
+        .signalSemaphoreCount = 1,
+        .pSignalSemaphores = &semaphore,
+    });
 
+    const auto result = vtable.QueueSubmit(
+        queue, static_cast<std::uint32_t>(std::size(next_submits)),
+        std::data(next_submits), fence);
+    submit_lock.unlock();
+
+    if (result != VK_SUCCESS) {
         return result;
     }
 
     // We have to notify after we submit - otherwise we have a race where we
     // wait for work that wasn't submitted.
     for (auto&& [submit, handle] : std::views::zip(submit_span, handles)) {
-        handle->was_submitted.store(true, std::memory_order_relaxed);
+        handle->mark_submitted(signal_value);
         context->strategy->notify_submit(submit, std::move(handle));
     }
 
@@ -512,16 +561,31 @@ QueueSubmit2Impl(VkQueue queue, std::uint32_t submit_count,
             return next_submit;
         });
 
-    if (const auto result = queue_submit_func(
-            queue, static_cast<std::uint32_t>(std::size(next_submits)),
-            std::data(next_submits), fence);
-        result != VK_SUCCESS) {
+    // See QueueSubmit. ALL_COMMANDS makes the signal cover all earlier work.
+    auto submit_lock = std::unique_lock{context->timestamp_pool->submit_mutex};
+    const auto signal_ssi = VkSemaphoreSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = context->timestamp_pool->get_semaphore(),
+        .value = context->timestamp_pool->next_signal_value(),
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+    next_submits.push_back(VkSubmitInfo2{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signal_ssi,
+    });
 
+    const auto result = queue_submit_func(
+        queue, static_cast<std::uint32_t>(std::size(next_submits)),
+        std::data(next_submits), fence);
+    submit_lock.unlock();
+
+    if (result != VK_SUCCESS) {
         return result;
     }
 
     for (auto&& [submit, handle] : std::views::zip(submit_span, handles)) {
-        handle->was_submitted.store(true, std::memory_order_relaxed);
+        handle->mark_submitted(signal_ssi.value);
         context->strategy->notify_submit(submit, std::move(handle));
     }
 

@@ -3,7 +3,9 @@
 #include "helper.hh"
 #include "queue_context.hh"
 
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <ranges>
 #include <span>
@@ -58,6 +60,17 @@ TimestampPool::QueryChunk::CommandBuffersOwner::CommandBuffersOwner(
     };
     THROW_NOT_VKSUCCESS(device_context.vtable.AllocateCommandBuffers(
         device_context.device, &cbai, std::data(this->command_buffers)));
+
+    // We bypassed the loader, so layers below us (e.g. validation) can't
+    // dispatch with these until we set their dispatch data.
+    if (const auto& set_loader_data = device_context.set_device_loader_data;
+        set_loader_data) {
+
+        for (const auto& command_buffer : this->command_buffers) {
+            THROW_NOT_VKSUCCESS(
+                set_loader_data(device_context.device, command_buffer));
+        }
+    }
 }
 
 TimestampPool::QueryChunk::CommandBuffersOwner::~CommandBuffersOwner() {
@@ -71,9 +84,61 @@ TimestampPool::QueryChunk::CommandBuffersOwner::~CommandBuffersOwner() {
 
 TimestampPool::QueryChunk::~QueryChunk() {}
 
+TimestampPool::SemaphoreOwner::SemaphoreOwner(const QueueContext& queue_context)
+    : queue_context(queue_context) {
+
+    const auto& device_context = this->queue_context.device;
+
+    const auto stci = VkSemaphoreTypeCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0,
+    };
+    const auto sci = VkSemaphoreCreateInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &stci,
+    };
+
+    THROW_NOT_VKSUCCESS(device_context.vtable.CreateSemaphore(
+        device_context.device, &sci, nullptr, &this->semaphore));
+}
+
+TimestampPool::SemaphoreOwner::~SemaphoreOwner() {
+    const auto& device_context = this->queue_context.device;
+    device_context.vtable.DestroySemaphore(device_context.device,
+                                           this->semaphore, nullptr);
+}
+
 TimestampPool::TimestampPool(QueueContext& queue_context)
     : queue_context(queue_context),
+      semaphore(std::make_unique<SemaphoreOwner>(queue_context)),
       reaper_worker(std::bind_front(&TimestampPool::do_reaper, this)) {}
+
+const VkSemaphore& TimestampPool::get_semaphore() const {
+    return *this->semaphore;
+}
+
+std::uint64_t TimestampPool::next_signal_value() {
+    return this->last_signal_value.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+void TimestampPool::await_signal_value(const std::uint64_t value) const {
+    const auto& device_context = this->queue_context.device;
+
+    const auto swi = VkSemaphoreWaitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+        .semaphoreCount = 1,
+        .pSemaphores = &this->get_semaphore(),
+        .pValues = &value,
+    };
+
+    // Ignore errors: without a timeout this only fails on device loss (or
+    // OOM), and throwing on the reaper thread would terminate the process.
+    [[maybe_unused]] const auto result =
+        device_context.vtable.WaitSemaphoresKHR(
+            device_context.device, &swi,
+            std::numeric_limits<std::uint64_t>::max());
+}
 
 std::shared_ptr<TimestampPool::Handle> TimestampPool::acquire() {
     const auto lock = std::scoped_lock{this->mutex};
@@ -166,8 +231,11 @@ void TimestampPool::do_reaper(const std::stop_token stoken) {
         // Allow more to go on the queue while we wait for it to finish.
         lock.unlock();
         // Only wait if the timestamp commands actually made it to the GPU.
-        if (handle_ptr->was_submitted.load(std::memory_order_relaxed)) {
-            handle_ptr->await_end();
+        if (const auto value =
+                handle_ptr->signal_value.load(std::memory_order_acquire);
+            value) {
+
+            this->await_signal_value(value);
         }
 
         // Lock our mutex, allow the queue to use it again and delete it.
@@ -187,6 +255,11 @@ const VkCommandBuffer& TimestampPool::Handle::get_end_buffer() const {
     const auto command_buffers =
         std::data(this->query_chunk.command_buffers->command_buffers);
     return command_buffers[this->query_index + 1];
+}
+
+void TimestampPool::Handle::mark_submitted(const std::uint64_t value) {
+    assert(value);
+    this->signal_value.store(value, std::memory_order_release);
 }
 
 DeviceClock::time_point

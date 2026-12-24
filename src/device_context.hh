@@ -29,6 +29,8 @@ class DeviceContext final : public Context {
     const bool was_layer_enabled{};
     const VkDevice device{};
     const VkuDeviceDispatchTable vtable{};
+    // From VK_LOADER_DATA_CALLBACK, may be null.
+    const PFN_vkSetDeviceLoaderData set_device_loader_data{};
 
     std::shared_mutex mutex{};
     std::unique_ptr<DeviceClock> clock{};
@@ -39,7 +41,8 @@ class DeviceContext final : public Context {
     explicit DeviceContext(InstanceContext& parent_instance,
                            PhysicalDeviceContext& parent_physical,
                            const VkDevice& device, const bool was_layer_enabled,
-                           VkuDeviceDispatchTable&& vtable);
+                           VkuDeviceDispatchTable&& vtable,
+                           const PFN_vkSetDeviceLoaderData set_loader_data);
     virtual ~DeviceContext();
 };
 
